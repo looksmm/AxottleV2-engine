@@ -12,6 +12,19 @@ jobs:
   engine:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: local_test_only
+          POSTGRES_DB: axottle_source_1234567890abcdef
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -20,4 +33,16 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet -mod=readonly ./...
-      - run: go test -mod=readonly -race ./...
+      - name: Test Engine runtime and isolated migrations
+        env:
+          TEST_DATABASE_URL: postgres://postgres:local_test_only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres?sslmode=disable
+          TEST_RESTORE_DATABASE_URL: postgres://postgres:local_test_only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/axottle_source_1234567890abcdef?sslmode=disable
+        run: |
+          export APPLY_RECEIPT_TEST_DSN="$TEST_DATABASE_URL" POINTJSON_TEST_DSN="$TEST_DATABASE_URL" TEST_ENGINE_DATABASE_URL="$TEST_DATABASE_URL"
+          go test -mod=readonly -race ./...
+      - name: Build Engine without Web or Core
+        run: |
+          go build -mod=readonly -trimpath -o axottle-engine ./cmd/axottle-engine
+          ./axottle-engine version
+          go list -deps ./cmd/axottle-engine > "$RUNNER_TEMP/engine-deps"
+          if grep -E '^github.com/looksmm/AxottleV2(-web)?/' "$RUNNER_TEMP/engine-deps"; then exit 1; fi

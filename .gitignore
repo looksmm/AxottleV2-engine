@@ -1,2 +1,5 @@
 *.test
 __pycache__/
+/axottle-engine
+/bin/
+.DS_Store
