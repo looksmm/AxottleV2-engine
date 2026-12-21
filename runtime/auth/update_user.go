@@ -8,6 +8,8 @@ import (
 )
 
 type UpdateUserInput struct {
+	// CheckLocked runs after the target is locked and before any edit.
+	CheckLocked func(context.Context, *sql.Tx) error
 	DisplayName *string
 	Status      *string
 	Permissions *[]string
@@ -58,6 +60,11 @@ func (s *Service) UpdateUser(ctx context.Context, id string, in UpdateUserInput,
 			return nil, ErrAccountNotFound
 		}
 		return nil, err
+	}
+	if in.CheckLocked != nil {
+		if err := in.CheckLocked(ctx, tx); err != nil {
+			return nil, err
+		}
 	}
 	if current.IsBootstrapSuperuser && (in.ProjectIDs != nil || in.Status != nil && *in.Status != "active" || in.Permissions != nil && !HasWildcard(*in.Permissions)) {
 		return nil, ErrSuperuserProtected

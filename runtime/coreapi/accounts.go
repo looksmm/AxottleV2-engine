@@ -3,13 +3,13 @@ package coreapi
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 
 	"github.com/looksmm/AxottleV2-engine/runtime/audit"
 	"github.com/looksmm/AxottleV2-engine/runtime/auth"
-	"github.com/looksmm/AxottleV2-engine/runtime/authhttp"
 	"github.com/looksmm/AxottleV2-engine/runtime/projects"
 )
 
@@ -42,6 +42,8 @@ func (s *Server) accountWorkspace(w http.ResponseWriter, r *http.Request) (*http
 
 func accountError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, errAccountChanged):
+		respond(w, http.StatusConflict, map[string]string{"code": "account_changed", "error": "account has changed"})
 	case errors.Is(err, auth.ErrAccountNotFound), errors.Is(err, projects.ErrNotFound):
 		failure(w, 404, "account not found")
 	case errors.Is(err, auth.ErrPermissionDelegation):
@@ -57,88 +59,37 @@ func accountError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *Server) accountView(r *http.Request, a auth.Admin) (map[string]any, error) {
-	v := authhttp.AccountView(a)
-	ids, err := s.auth.ProjectIDs(r.Context(), a.ID)
-	if err != nil {
-		return nil, err
-	}
-	totp, err := s.auth.TOTPStatus(r.Context(), a.ID)
-	if err != nil {
-		return nil, err
-	}
-	if actor := auth.AdminFromContext(r.Context()); actor != nil && !actor.IsBootstrapSuperuser && projects.ID(r.Context()) != "" {
-		v["project_ids"] = []string{projects.ID(r.Context())}
-		delete(v, "last_login_at")
-		delete(v, "has_password")
-		return v, nil
-	}
-	v["project_ids"] = ids
-	v["auth_methods"] = map[string]bool{"password": a.HasPassword, "totp": totp.Enabled}
-	return v, nil
-}
-
 func (s *Server) getAccount(w http.ResponseWriter, r *http.Request) {
 	actor := auth.AdminFromContext(r.Context())
 	id := r.PathValue("id")
-	if actor.ID != id {
-		if !actor.Can(auth.PermAccountsManage) {
-			failure(w, 403, "permission required")
-			return
-		}
+	own := actor.ID == id
+	if !own && !actor.Can(auth.PermAccountsManage) {
+		failure(w, 403, "permission required")
+		return
+	}
+	if !own || (actor.Can(auth.PermAccountsManage) && r.Header.Get("X-Axottle-Project") != "") {
 		var ok bool
 		r, ok = s.accountWorkspace(w, r)
 		if !ok {
 			return
 		}
-		if err := projects.RequireAccount(r.Context(), s.db.DB, id); err != nil {
-			accountError(w, err)
-			return
-		}
 	}
-	a, err := s.auth.GetAccount(r.Context(), id)
+	project := projects.ID(r.Context())
+	a, err := s.accountSnapshot(r.Context(), id, project)
 	if err != nil {
 		accountError(w, err)
 		return
 	}
-	view, err := s.accountView(r, *a)
-	if err != nil {
-		accountError(w, err)
+	if !actor.IsBootstrapSuperuser && a.IsBootstrapSuperuser {
+		accountError(w, auth.ErrAccountNotFound)
 		return
 	}
-	respond(w, 200, view)
-}
-
-func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
-	r, ok := s.accountWorkspace(w, r)
-	if !ok {
-		return
+	// An operator may always read their own profile. Infer an editor scope
+	// only for a single explicit grant, just as the directory does.
+	if own && actor.Can(auth.PermAccountsManage) && project == "" && !actor.IsBootstrapSuperuser && !a.global && len(a.grants) == 1 {
+		r = r.WithContext(projects.WithWorkspace(r.Context(), a.grants[0], ""))
 	}
-	accounts, err := s.auth.ListAccounts(r.Context())
-	if err != nil {
-		accountError(w, err)
-		return
-	}
-	list := []map[string]any{}
-	for _, a := range accounts {
-		if !auth.AdminFromContext(r.Context()).IsBootstrapSuperuser && a.IsBootstrapSuperuser {
-			continue
-		}
-		if err := projects.RequireAccount(r.Context(), s.db.DB, a.ID); err != nil {
-			if errors.Is(err, projects.ErrNotFound) {
-				continue
-			}
-			accountError(w, err)
-			return
-		}
-		view, err := s.accountView(r, a)
-		if err != nil {
-			accountError(w, err)
-			return
-		}
-		list = append(list, view)
-	}
-	respond(w, 200, map[string]any{"accounts": list})
+	respond(w, 200, a.view(r))
 }
 
 func (s *Server) validateAccountProjects(r *http.Request, ids []string) error {
@@ -182,18 +133,27 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 		accountError(w, err)
 		return
 	}
-	created, err := s.auth.CreateUser(r.Context(), auth.CreateUserInput{Username: req.Username, DisplayName: req.DisplayName, Password: req.Password, Permissions: req.Permissions, ProjectIDs: req.ProjectIDs, GlobalProjects: req.GlobalProjects})
+	token, _ := s.sessions.RequestToken(r)
+	var record accountSnapshot
+	_, err := s.auth.CreateUser(r.Context(), auth.CreateUserInput{
+		Username: req.Username, DisplayName: req.DisplayName, Password: req.Password,
+		Permissions: req.Permissions, ProjectIDs: req.ProjectIDs, GlobalProjects: req.GlobalProjects,
+	}, func(ctx context.Context, tx *sql.Tx, a *auth.Admin) error {
+		if err := s.checkAccountEdit(ctx, tx, a.ID, token, "", nil); err != nil {
+			return err
+		}
+		created, err := scanAccount(tx.QueryRowContext(ctx, accountColumns+" WHERE a.id=$1", a.ID))
+		if err != nil {
+			return err
+		}
+		record = created
+		return audit.WriteTx(ctx, tx, audit.Entry{ActorType: "admin", ActorID: actor.Username, Action: "auth.account.created", ResourceType: "admin", ResourceID: a.ID, ResourceName: a.Username})
+	})
 	if err != nil {
 		accountError(w, err)
 		return
 	}
-	s.log(r, "auth.account.created", "admin", created.ID)
-	view, err := s.accountView(r, *created)
-	if err != nil {
-		accountError(w, err)
-		return
-	}
-	respond(w, 201, view)
+	respond(w, 201, record.view(r))
 }
 
 func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
@@ -206,19 +166,31 @@ func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
 		accountError(w, err)
 		return
 	}
-	target, err := s.auth.GetAccount(r.Context(), id)
+	target, err := s.accountSnapshot(r.Context(), id, "")
 	if err != nil {
 		accountError(w, err)
 		return
 	}
 	var req struct {
-		DisplayName *string   `json:"display_name"`
-		Status      *string   `json:"status"`
-		Permissions *[]string `json:"permissions"`
-		ProjectIDs  *[]string `json:"project_ids"`
+		Revision    json.RawMessage `json:"revision"`
+		DisplayName *string         `json:"display_name"`
+		Status      *string         `json:"status"`
+		Permissions *[]string       `json:"permissions"`
+		ProjectIDs  *[]string       `json:"project_ids"`
 	}
 	if !decode(w, r, &req) {
 		return
+	}
+	// Legacy clients omit the revision. Protect their read-to-write interval
+	// inside this request. A supplied revision also covers time spent editing.
+	revision := target.revision()
+	if req.Revision != nil {
+		var supplied string
+		if json.Unmarshal(req.Revision, &supplied) != nil || strings.TrimSpace(supplied) == "" || len(supplied) > 128 {
+			failure(w, 400, "invalid account revision")
+			return
+		}
+		revision = supplied
 	}
 	if req.DisplayName == nil && req.Status == nil && req.Permissions == nil && req.ProjectIDs == nil {
 		failure(w, 400, "account change is required")
@@ -264,19 +236,26 @@ func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	updated, err := s.auth.UpdateUser(r.Context(), id, auth.UpdateUserInput{DisplayName: req.DisplayName, Status: req.Status, Permissions: req.Permissions, ProjectIDs: req.ProjectIDs}, func(ctx context.Context, tx *sql.Tx, a *auth.Admin) error {
-		return audit.WriteTx(ctx, tx, audit.Entry{ActorType: "admin", ActorID: actor.Username, Action: "auth.account.updated", ResourceType: "admin", ResourceID: a.ID})
+	token, _ := s.sessions.RequestToken(r)
+	var updated accountSnapshot
+	_, err = s.auth.UpdateUser(r.Context(), id, auth.UpdateUserInput{
+		DisplayName: req.DisplayName, Status: req.Status, Permissions: req.Permissions, ProjectIDs: req.ProjectIDs,
+		CheckLocked: func(ctx context.Context, tx *sql.Tx) error {
+			return s.checkAccountEdit(ctx, tx, id, token, revision, req.Permissions)
+		},
+	}, func(ctx context.Context, tx *sql.Tx, a *auth.Admin) error {
+		snapshot, err := scanAccount(tx.QueryRowContext(ctx, accountColumns+" WHERE a.id=$1", a.ID))
+		if err != nil {
+			return err
+		}
+		updated = snapshot
+		return audit.WriteTx(ctx, tx, audit.Entry{ActorType: "admin", ActorID: actor.Username, Action: "auth.account.updated", ResourceType: "admin", ResourceID: a.ID, ResourceName: a.Username})
 	})
 	if err != nil {
 		accountError(w, err)
 		return
 	}
-	view, err := s.accountView(r, *updated)
-	if err != nil {
-		accountError(w, err)
-		return
-	}
-	respond(w, 200, view)
+	respond(w, 200, updated.view(r))
 }
 
 func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
@@ -293,11 +272,23 @@ func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		accountError(w, err)
 		return
 	}
-	if err := s.auth.DeleteAccount(r.Context(), id); err != nil {
+	target, err := s.accountSnapshot(r.Context(), id, "")
+	if err != nil {
 		accountError(w, err)
 		return
 	}
-	s.log(r, "auth.account.deleted", "admin", id)
+	token, _ := s.sessions.RequestToken(r)
+	actor := auth.AdminFromContext(r.Context())
+	err = s.auth.DeleteAccountChecked(r.Context(), id, func(ctx context.Context, tx *sql.Tx) error {
+		if err := s.checkAccountEdit(ctx, tx, id, token, target.revision(), nil); err != nil {
+			return err
+		}
+		return audit.WriteTx(ctx, tx, audit.Entry{ActorType: "admin", ActorID: actor.Username, Action: "auth.account.deleted", ResourceType: "admin", ResourceID: id, ResourceName: target.Username})
+	})
+	if err != nil {
+		accountError(w, err)
+		return
+	}
 	respond(w, 200, map[string]string{"status": "account deleted"})
 }
 

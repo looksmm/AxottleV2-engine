@@ -663,14 +663,28 @@ func decodePermissions(raw []byte) ([]string, error) {
 // the acting admin's id. Deleting cascades to that admin's sessions (FK ON
 // DELETE CASCADE), logging them out immediately.
 func (s *Service) DeleteAccount(ctx context.Context, id string) error {
+	return s.DeleteAccountChecked(ctx, id, nil)
+}
+
+// DeleteAccountChecked executes the caller's access and audit checks under
+// the same lock as deletion. Any failure also preserves the user's sessions.
+func (s *Service) DeleteAccountChecked(ctx context.Context, id string, check func(context.Context, *sql.Tx) error) error {
 	if err := s.authorizeAccountEdit(ctx, id); err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, "LOCK TABLE admins IN SHARE ROW EXCLUSIVE MODE"); err != nil {
 		return err
 	}
 	// The bootstrap superuser can never be deleted (§3). Checked here so the
 	// caller gets ErrSuperuserProtected rather than the raw trigger violation.
 	var isSuperuser bool
-	err := s.db.QueryRowContext(ctx,
-		"SELECT is_bootstrap_superuser FROM admins WHERE id = $1", id).Scan(&isSuperuser)
+	err = tx.QueryRowContext(ctx,
+		"SELECT is_bootstrap_superuser FROM admins WHERE id = $1 FOR UPDATE", id).Scan(&isSuperuser)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrAccountNotFound
 	}
@@ -682,14 +696,19 @@ func (s *Service) DeleteAccount(ctx context.Context, id string) error {
 	}
 
 	var count int
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM admins").Scan(&count); err != nil {
+	if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM admins").Scan(&count); err != nil {
 		return fmt.Errorf("count admins: %w", err)
 	}
 	if count <= 1 {
 		return ErrLastAdmin
 	}
 
-	res, err := s.db.ExecContext(ctx, "DELETE FROM admins WHERE id = $1", id)
+	if check != nil {
+		if err := check(ctx, tx); err != nil {
+			return err
+		}
+	}
+	res, err := tx.ExecContext(ctx, "DELETE FROM admins WHERE id = $1", id)
 	if err != nil {
 		if isSuperuserTriggerViolation(err) {
 			return ErrSuperuserProtected
@@ -699,7 +718,7 @@ func (s *Service) DeleteAccount(ctx context.Context, id string) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrAccountNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 // ChangePassword verifies the account's current password, then rotates it to a
