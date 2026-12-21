@@ -13,6 +13,7 @@ import (
 	"github.com/looksmm/AxottleV2-engine/runtime/projects"
 )
 
+var ErrPreferenceDenied = errors.New("settings permission required")
 var ErrInvalidPreference = errors.New("invalid preference")
 var preferenceKeys = map[string]int{"panel.name": 120, "panel.language": 16, "panel.timezone": 80}
 
@@ -22,11 +23,18 @@ type PreferencePatch struct {
 }
 
 var ErrPreferenceChanged = errors.New("Эти настройки изменились в другом окне. Обновите страницу и проверьте значения.")
+
 const DefaultPanelName = "AxottleV2"
 
 var preferenceDefaults = map[string]string{"panel.name": DefaultPanelName, "panel.language": "ru", "panel.timezone": "UTC"}
 
 func SavePreferences(ctx context.Context, database *sql.DB, patch PreferencePatch, actor string) error {
+	return SavePreferencesAuthorized(ctx, database, patch, func(*sql.Tx) (string, bool) { return actor, true })
+}
+
+// SavePreferencesAuthorized rechecks the operator after the project-independent
+// preference lock. Only the refreshed identity can be used in the audit.
+func SavePreferencesAuthorized(ctx context.Context, database *sql.DB, patch PreferencePatch, authorize func(*sql.Tx) (string, bool)) error {
 	settings := patch.Settings
 	for key, value := range settings {
 		limit, ok := preferenceKeys[key]
@@ -37,11 +45,11 @@ func SavePreferences(ctx context.Context, database *sql.DB, patch PreferencePatc
 			return fmt.Errorf("%w: %s", ErrInvalidPreference, "unsupported panel language")
 		}
 		if key == "panel.timezone" {
-			if _, err := time.LoadLocation(value); err != nil {
+			if _, err := time.LoadLocation(value); err != nil || value == "" || value == "Local" {
 				return fmt.Errorf("%w: %s", ErrInvalidPreference, "unknown timezone")
 			}
 		}
-		if key == "panel.name" && strings.TrimSpace(value) == "" {
+		if key == "panel.name" && (strings.TrimSpace(value) == "" || strings.ContainsAny(value, "\x00\r\n")) {
 			return fmt.Errorf("%w: %s", ErrInvalidPreference, "panel name is required")
 		}
 	}
@@ -54,6 +62,13 @@ func SavePreferences(ctx context.Context, database *sql.DB, patch PreferencePatc
 	// alone cannot protect concurrent inserts for the same key.
 	if _, err = tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtext('axottle.settings.general'))"); err != nil {
 		return err
+	}
+	if authorize == nil {
+		return ErrPreferenceDenied
+	}
+	actor, ok := authorize(tx)
+	if !ok {
+		return ErrPreferenceDenied
 	}
 	before, after := map[string]string{}, map[string]string{}
 	for key, value := range settings {

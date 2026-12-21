@@ -3,6 +3,7 @@ package coreapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/looksmm/AxottleV2-sdk/version"
 	"github.com/looksmm/AxottleV2-engine/runtime/audit"
 	"github.com/looksmm/AxottleV2-engine/runtime/auth"
 	"github.com/looksmm/AxottleV2-engine/runtime/authhttp"
@@ -20,6 +20,7 @@ import (
 	"github.com/looksmm/AxottleV2-engine/runtime/projects"
 	"github.com/looksmm/AxottleV2-engine/runtime/secretstore"
 	"github.com/looksmm/AxottleV2-engine/runtime/setup"
+	"github.com/looksmm/AxottleV2-sdk/version"
 )
 
 type Config struct {
@@ -398,7 +399,7 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 		failure(w, 500, "settings unavailable")
 		return
 	}
-	respond(w, 200, map[string]any{"settings": values})
+	respond(w, 200, map[string]any{"settings": values, "can_manage": auth.AdminFromContext(r.Context()).Can(auth.PermSettingsManage)})
 }
 func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 	var req coredata.PreferencePatch
@@ -409,7 +410,19 @@ func (s *Server) updateSettings(w http.ResponseWriter, r *http.Request) {
 		failure(w, 400, "settings are required")
 		return
 	}
-	if err := coredata.SavePreferences(r.Context(), s.db.DB, req, auth.AdminFromContext(r.Context()).Username); err != nil {
+	token, _ := s.sessions.RequestToken(r)
+	caller := auth.AdminFromContext(r.Context())
+	if err := coredata.SavePreferencesAuthorized(r.Context(), s.db.DB, req, func(tx *sql.Tx) (string, bool) {
+		user, err := s.auth.ValidateTokenTx(r.Context(), tx, token)
+		if err != nil || caller == nil || user.ID != caller.ID || !user.Can(auth.PermSettingsManage) || !user.Can(auth.PermSettingsView) {
+			return "", false
+		}
+		return user.Username, true
+	}); err != nil {
+		if errors.Is(err, coredata.ErrPreferenceDenied) {
+			failure(w, http.StatusForbidden, "settings permission required")
+			return
+		}
 		code := http.StatusInternalServerError
 		message := "settings update failed"
 		if errors.Is(err, coredata.ErrPreferenceChanged) {

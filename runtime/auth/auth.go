@@ -368,18 +368,37 @@ func (s *Service) DisableTOTP(ctx context.Context, adminID, password, code strin
 }
 
 func (s *Service) ValidateToken(ctx context.Context, token string) (*Admin, error) {
+	return s.validateToken(ctx, token, nil)
+}
+
+// ValidateTokenTx refreshes grants after waiting for a write lock, keeping
+// the session and its operator stable through the commit.
+func (s *Service) ValidateTokenTx(ctx context.Context, tx *sql.Tx, token string) (*Admin, error) {
+	if tx == nil {
+		return nil, errors.New("transaction required")
+	}
+	return s.validateToken(ctx, token, tx)
+}
+
+func (s *Service) validateToken(ctx context.Context, token string, tx *sql.Tx) (*Admin, error) {
 	tokenHash := hashToken(token)
+	row := s.db.QueryRowContext
+	lock := ""
+	if tx != nil {
+		row = tx.QueryRowContext
+		lock = " FOR SHARE OF s, a"
+	}
 
 	var admin Admin
 	var permsRaw []byte
 	var hasPassword bool
 	var issuedAt time.Time
-	err := s.db.QueryRowContext(ctx, `
+	err := row(ctx, `
 		SELECT a.id, a.username, a.display_name, a.role, a.status,
 		       a.is_bootstrap_superuser, a.permissions, a.password_hash IS NOT NULL, s.created_at
 		FROM sessions s JOIN admins a ON s.admin_id = a.id
 		WHERE s.token_hash = $1 AND s.expires_at > $2 AND a.status = 'active'
-	`, tokenHash, time.Now()).Scan(&admin.ID, &admin.Username, &admin.DisplayName, &admin.Role,
+	`+lock, tokenHash, time.Now()).Scan(&admin.ID, &admin.Username, &admin.DisplayName, &admin.Role,
 		&admin.Status, &admin.IsBootstrapSuperuser, &permsRaw, &hasPassword, &issuedAt)
 	if err != nil || admin.Status != "active" || !s.credentialBoundary.accepts(issuedAt) {
 		return nil, errors.New("invalid or expired token")
