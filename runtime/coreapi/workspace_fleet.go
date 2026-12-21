@@ -12,7 +12,7 @@ import (
 )
 
 // Keep the eligibility predicate identical for the picker and the locked write.
-const fleetEligible = ` n.status NOT IN ('archived','deleted') AND n.remnawave_deleted_at IS NULL
+const fleetEligible = ` n.management_mode <> 'agentless' AND n.status NOT IN ('archived','deleted','removed') AND n.remnawave_deleted_at IS NULL
  AND NOT EXISTS(SELECT 1 FROM agents WHERE node_id=n.id)
  AND NOT EXISTS(SELECT 1 FROM agent_enrollment_tokens WHERE node_id=n.id AND revoked_at IS NULL AND used_at IS NULL AND expires_at>now())`
 
