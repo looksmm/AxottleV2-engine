@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -18,7 +19,7 @@ import (
 // agent and the internal route resolver need the key, never the pool API.
 type ManagedGateway struct {
 	Project, Connection, Node, IP, Agent, Enrollment string
-	Key                                              string `json:"-"`
+	Key, PreviousSHA256                              string `json:"-"`
 	Active                                           bool
 }
 
@@ -31,7 +32,8 @@ const gatewaySecret = "secretstore:subscription:gateways:v1"
 
 type storedGateway struct {
 	ManagedGateway
-	Secret string `json:"key"`
+	Secret   string `json:"key"`
+	Previous string `json:"previous,omitempty"`
 }
 
 var (
@@ -75,7 +77,10 @@ func ManagedGateways(ctx context.Context, vault *secretstore.Service) ([]Managed
 	out := make([]ManagedGateway, len(records))
 	for i, record := range records {
 		g := record.ManagedGateway
-		g.Key = record.Secret
+		g.Key, g.PreviousSHA256 = record.Secret, record.Previous
+		if g.PreviousSHA256 != "" && (g.Active || !gatewayKey.MatchString(g.PreviousSHA256)) {
+			return nil, errGatewayVault
+		}
 		if !g.validScope() || !gatewayKey.MatchString(g.Key) || nodes[g.Node] || ips[g.IP] || agents[g.Agent] || keys[g.Key] {
 			return nil, errGatewayVault
 		}
@@ -88,7 +93,7 @@ func ManagedGateways(ctx context.Context, vault *secretstore.Service) ([]Managed
 func saveGateways(ctx context.Context, vault *secretstore.Service, rows []ManagedGateway) error {
 	records := make([]storedGateway, len(rows))
 	for i, g := range rows {
-		records[i] = storedGateway{ManagedGateway: g, Secret: g.Key}
+		records[i] = storedGateway{ManagedGateway: g, Secret: g.Key, Previous: g.PreviousSHA256}
 	}
 	raw, err := json.Marshal(records)
 	if err != nil {
@@ -118,19 +123,70 @@ func lockGateways(ctx context.Context, tx *sql.Tx, vault *secretstore.Service) (
 // PrepareGateway reserves one pending key. Retrying the same registration,
 // even after activation, neither rotates its key nor changes its state.
 func PrepareGateway(ctx context.Context, tx *sql.Tx, vault *secretstore.Service, want ManagedGateway) (ManagedGateway, error) {
-	if !want.validScope() {
+	return prepareGateway(ctx, tx, vault, want, false)
+}
+
+// ReconcileGateway is for an explicit operator installation. It can replace
+// a stale registration only with the current inventory identity. Read-only
+// pool queries and normal retries must never retire another gateway.
+func ReconcileGateway(ctx context.Context, tx *sql.Tx, vault *secretstore.Service, want ManagedGateway) (ManagedGateway, error) {
+	return prepareGateway(ctx, tx, vault, want, true)
+}
+
+// A disconnected agent still owns its gateway. Lock the matching rows until
+// the encrypted snapshot and the associated task commit together.
+func registered(ctx context.Context, tx *sql.Tx, g ManagedGateway, target bool) (bool, error) {
+	var ok bool
+	err := tx.QueryRowContext(ctx, `SELECT true FROM nodes n JOIN agents a ON a.node_id=n.id
+ JOIN remnawave_connections c ON c.id=n.connection_id AND c.project_id=n.project_id
+ WHERE n.id=$1 AND n.project_id=$2 AND n.connection_id=$3 AND n.ip=$4 AND a.id=$5
+ AND extract(epoch from a.enrolled_at)::text=$6 AND n.status<>'removed'
+ AND (NOT $7 OR (n.status='active' AND n.node_type='subscription' AND n.runtime_mode='subscription_page'
+ AND n.management_mode='axottle_managed' AND a.role='node' AND a.status='online'))
+ FOR SHARE OF n,a,c NOWAIT`, g.Node, g.Project, g.Connection, g.IP, g.Agent, g.Enrollment, target).Scan(&ok)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return ok, err
+}
+
+func prepareGateway(ctx context.Context, tx *sql.Tx, vault *secretstore.Service, want ManagedGateway, reconcile bool) (ManagedGateway, error) {
+	if !want.validScope() || want.PreviousSHA256 != "" || reconcile && (want.Key != "" || want.Active) {
 		return ManagedGateway{}, ErrConflict
 	}
 	v, rows, err := lockGateways(ctx, tx, vault)
 	if err != nil {
 		return ManagedGateway{}, err
 	}
+	if reconcile {
+		if ok, err := registered(ctx, tx, want, true); err != nil {
+			return ManagedGateway{}, err
+		} else if !ok {
+			return ManagedGateway{}, ErrConflict
+		}
+	}
+	kept := rows[:0]
 	for _, g := range rows {
 		if g.sameScope(want) && (want.Key == "" || hmac.Equal([]byte(g.Key), []byte(want.Key))) {
 			return g, nil
 		}
-		if g.Node == want.Node || g.IP == want.IP || g.Agent == want.Agent {
+		if g.Node != want.Node && g.IP != want.IP && g.Agent != want.Agent {
+			kept = append(kept, g)
+			continue
+		}
+		if !reconcile {
 			return ManagedGateway{}, ErrConflict
+		}
+		if ok, err := registered(ctx, tx, g, false); err != nil {
+			return ManagedGateway{}, err
+		} else if ok {
+			return ManagedGateway{}, ErrConflict
+		}
+		// Only a previously managed installation on the same host can be
+		// rekeyed. Never give the new agent the old credential.
+		if g.IP == want.IP {
+			digest := sha256.Sum256([]byte(g.Key))
+			want.PreviousSHA256 = hex.EncodeToString(digest[:])
 		}
 	}
 	if want.Key != "" || want.Active {
@@ -142,7 +198,7 @@ func PrepareGateway(ctx context.Context, tx *sql.Tx, vault *secretstore.Service,
 	}
 	want.Key = hex.EncodeToString(key[:])
 	clear(key[:])
-	if err = saveGateways(ctx, v, append(rows, want)); err != nil {
+	if err = saveGateways(ctx, v, append(kept, want)); err != nil {
 		return ManagedGateway{}, err
 	}
 	return want, nil
@@ -166,6 +222,7 @@ func ActivateGateway(ctx context.Context, tx *sql.Tx, vault *secretstore.Service
 			return nil
 		}
 		rows[i].Active = true
+		rows[i].PreviousSHA256 = ""
 		return saveGateways(ctx, v, rows)
 	}
 	return ErrConflict
