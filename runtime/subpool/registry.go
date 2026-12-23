@@ -183,11 +183,17 @@ func LockDraft(ctx context.Context, tx *sql.Tx, project, connection, host, id st
 	}
 	var occupied bool
 	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT FROM franchise_services WHERE (id<>$1 AND draft->>'Domain'=$2) OR live->>'Domain'=$2
+ SELECT FROM franchise_services WHERE (id<>$1 AND lower(draft->>'Domain')=$2) OR lower(live->>'Domain')=$2
  UNION ALL SELECT FROM franchise_claims WHERE resource='host:'||$2
  UNION ALL SELECT FROM franchise_partner_domains WHERE host=$2 AND expires>now()
- UNION ALL SELECT FROM nodes WHERE domain=$2 AND status<>'removed'
- UNION ALL SELECT FROM node_domains d JOIN nodes n ON n.id=d.node_id WHERE d.domain=$2 AND n.status<>'removed')`, id, host).Scan(&occupied)
+ UNION ALL SELECT FROM nodes WHERE lower(domain)=$2 AND status<>'removed'
+ UNION ALL SELECT FROM node_domains d JOIN nodes n ON n.id=d.node_id WHERE lower(d.domain)=$2 AND n.status<>'removed'
+ UNION ALL SELECT FROM subscription_page_instances WHERE lower(domain)=$2
+   OR lower(split_part(split_part(split_part(public_base_url,'://',2),'/',1),':',1))=$2
+ UNION ALL SELECT FROM decoy_site_deployments WHERE lower(domain)=$2
+ UNION ALL SELECT FROM system_settings WHERE key LIKE 'delivery.pool.v1.%' AND lower(value_json->>'requested')=$2
+ UNION ALL SELECT FROM system_settings WHERE key=$3 AND (value_json->>'project' IS DISTINCT FROM $4
+   OR value_json->>'connection' IS DISTINCT FROM $5 OR value_json @> '{"initial":true}'))`, id, host, Key(host), project, connection).Scan(&occupied)
 	if err != nil {
 		return err
 	}
