@@ -7,8 +7,8 @@ import (
 	_ "embed"
 	"fmt"
 
-	"github.com/looksmm/AxottleV2-sdk/tcprelay"
 	"github.com/looksmm/AxottleV2-engine/runtime/db"
+	"github.com/looksmm/AxottleV2-engine/runtime/tcprelaystore"
 )
 
 //go:embed schema.sql
@@ -108,7 +108,7 @@ func migrateTx(ctx context.Context, tx *sql.Tx, native bool) error {
 	CREATE UNIQUE INDEX IF NOT EXISTS core_flow_apply_pending ON core_flow_apply_operations(project_id,flow_id) WHERE status='reconciliation_required'`); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, tcprelay.Schema); err != nil {
+	if _, err := tx.ExecContext(ctx, tcprelaystore.Schema); err != nil {
 		return err
 	}
 	if native && !legacy {

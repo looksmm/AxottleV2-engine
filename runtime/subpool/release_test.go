@@ -1,24 +1,15 @@
 package subpool
 
 import (
-	"database/sql"
-	"os"
 	"strings"
 	"testing"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/looksmm/AxottleV2-engine/runtime/coredata"
+	"github.com/looksmm/AxottleV2-engine/runtime/internal/testdb"
 )
 
 func TestReleasePostgres(t *testing.T) {
-	dsn := os.Getenv("TEST_ENGINE_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("requires disposable PostgreSQL")
-	}
-	db, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := testdb.Open(t, coredata.MigrateNative)
 	ctx := t.Context()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -32,7 +23,7 @@ func TestReleasePostgres(t *testing.T) {
 		}
 	}
 	for _, name := range strings.Fields("system_settings nodes node_domains flow_blocks decoy_site_deployments subscription_page_instances") {
-		exec("CREATE TEMP TABLE " + name + " (LIKE public." + name + " INCLUDING ALL) ON COMMIT DROP")
+		exec("CREATE TEMP TABLE " + name + " (LIKE " + name + " INCLUDING ALL) ON COMMIT DROP")
 	}
 	exec(`CREATE TEMP TABLE franchise_services(draft jsonb,live jsonb);
  CREATE TEMP TABLE franchise_claims(resource text);

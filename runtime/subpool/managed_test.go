@@ -1,15 +1,14 @@
 package subpool
 
 import (
-	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 
-	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/looksmm/AxottleV2-engine/runtime/coredata"
+	"github.com/looksmm/AxottleV2-engine/runtime/internal/testdb"
 	"github.com/looksmm/AxottleV2-engine/runtime/secretstore"
 )
 
@@ -25,36 +24,16 @@ func TestManagedGatewayVisibility(t *testing.T) {
 }
 
 func TestManagedGatewaysPostgres(t *testing.T) {
-	dsn := os.Getenv("TEST_ENGINE_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("requires disposable PostgreSQL")
-	}
-	db, err := sql.Open("pgx", dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
+	db := testdb.Open(t, coredata.MigrateNative)
 	s, err := secretstore.New(db, strings.Repeat("x", 36))
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
-	schema := "subpool_" + strings.ToLower(rand.Text())
-	if _, err := db.ExecContext(ctx, "CREATE SCHEMA "+schema); err != nil {
-		t.Fatal(err)
-	}
-	defer db.Exec("DROP SCHEMA " + schema + " CASCADE")
-	if _, err := db.ExecContext(ctx, "CREATE TABLE "+schema+".secrets (LIKE public.secrets INCLUDING ALL)"); err != nil {
-		t.Fatal(err)
-	}
 	begin := func() *sql.Tx {
 		t.Helper()
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tx.ExecContext(ctx, "SET LOCAL search_path="+schema); err != nil {
-			tx.Rollback()
 			t.Fatal(err)
 		}
 		return tx
