@@ -6,7 +6,7 @@ require (
 	filippo.io/age v1.3.2
 	github.com/coreos/go-oidc/v3 v3.22.0
 	github.com/jackc/pgx/v5 v5.9.2
-	github.com/looksmm/AxottleV2-sdk v0.0.0-20261223024627-bd6e9220ddf8
+	github.com/looksmm/AxottleV2-sdk v0.0.0-20261223124534-c1d304465216
 	golang.org/x/crypto v0.58.0
 	golang.org/x/oauth2 v0.38.0
 	gopkg.in/yaml.v3 v3.0.1 // indirect
