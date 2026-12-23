@@ -1,39 +1,13 @@
 package coredata
 
 import (
-	"context"
-	"database/sql"
-	"fmt"
-	"os"
 	"testing"
-	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/looksmm/AxottleV2-engine/runtime/internal/testdb"
 )
 
-func nativeFixture(t *testing.T) (*sql.DB, context.Context) {
-	t.Helper()
-	url := os.Getenv("TEST_ENGINE_DATABASE_URL")
-	if url == "" {
-		t.Skip("requires isolated PostgreSQL")
-	}
-	cfg, err := pgx.ParseConfig(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	admin := stdlib.OpenDB(*cfg)
-	ns := fmt.Sprintf("native_%d", time.Now().UnixNano())
-	if _, err = admin.Exec("CREATE SCHEMA " + ns); err != nil {
-		t.Fatal(err)
-	}
-	cfg.RuntimeParams["search_path"] = ns
-	db := stdlib.OpenDB(*cfg)
-	t.Cleanup(func() { db.Close(); admin.Exec("DROP SCHEMA " + ns + " CASCADE"); admin.Close() })
-	return db, t.Context()
-}
 func TestNativeWorkspace(t *testing.T) {
-	db, ctx := nativeFixture(t)
+	db, ctx := testdb.Open(t, nil), t.Context()
 	for i := 0; i < 2; i++ {
 		if err := MigrateNative(ctx, db); err != nil {
 			t.Fatal(err)
@@ -62,7 +36,7 @@ func TestNativeWorkspace(t *testing.T) {
 	}
 }
 func TestNativeNoPartialAdoption(t *testing.T) {
-	db, ctx := nativeFixture(t)
+	db, ctx := testdb.Open(t, nil), t.Context()
 	if _, err := db.Exec(`CREATE TABLE nodes (old_data text); INSERT INTO nodes VALUES('preserve')`); err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +50,7 @@ func TestNativeNoPartialAdoption(t *testing.T) {
 }
 
 func TestTaskLookupUpgrade(t *testing.T) {
-	db, ctx := nativeFixture(t)
+	db, ctx := testdb.Open(t, nil), t.Context()
 	if err := Migrate(ctx, db); err != nil {
 		t.Fatal(err)
 	}
