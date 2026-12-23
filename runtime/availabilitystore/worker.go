@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"net/netip"
+	"reflect"
 	"sync"
 	"time"
 
@@ -301,7 +302,7 @@ func (w Worker) round(ctx context.Context, pid string, p healthpolicy.Policy, re
 		before := n.State.Signal
 		old := len(n.State.Sources)
 		n.State.RefreshReadings(time.Unix(now, 0), p, peers)
-		if n.State.Signal == before && len(changes[i]) == 0 && old == len(n.State.Sources) && time.Since(n.Updated) < time.Minute {
+		if reflect.DeepEqual(n.State.Signal, before) && len(changes[i]) == 0 && old == len(n.State.Sources) && time.Since(n.Updated) < time.Minute {
 			continue
 		}
 		if len(list) > 9 {
