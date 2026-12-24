@@ -251,13 +251,35 @@ func (s *Service) open(ctx context.Context, id string, ct, nonce []byte) ([]byte
 			continue
 		}
 		if newCT, newNonce, encErr := s.encrypt(pt); encErr == nil {
-			_, _ = s.db.ExecContext(ctx, `
-				UPDATE secrets SET value_encrypted = $2, nonce = $3 WHERE id = $1
-			`, id, newCT, newNonce)
+			if err := s.reseal(ctx, id, newCT, newNonce, ct, nonce); err != nil {
+				return nil, err
+			}
 		}
 		return pt, nil
 	}
 	return nil, err
+}
+
+// An optional write must not abort the caller's transaction. Keep the
+// connection and the caller's locks, and never replace a newer rotation.
+func (s *Service) reseal(ctx context.Context, id string, newCT, newNonce, ct, nonce []byte) error {
+	tx, scoped := s.db.(*sql.Tx)
+	if scoped {
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT axottle_reseal"); err != nil {
+			return err
+		}
+	}
+	_, err := s.db.ExecContext(ctx, "UPDATE secrets SET value_encrypted=$2,nonce=$3 WHERE id=$1 AND value_encrypted=$4 AND nonce=$5", id, newCT, newNonce, ct, nonce)
+	if !scoped {
+		return nil
+	}
+	if err != nil {
+		if _, e := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT axottle_reseal"); e != nil {
+			return e
+		}
+	}
+	_, err = tx.ExecContext(ctx, "RELEASE SAVEPOINT axottle_reseal")
+	return err
 }
 
 // deriveKey accepts hex(64), base64(44±2), raw(32), or anything else

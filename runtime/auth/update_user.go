@@ -69,13 +69,9 @@ func (s *Service) UpdateUser(ctx context.Context, id string, in UpdateUserInput,
 	if current.IsBootstrapSuperuser && (in.ProjectIDs != nil || in.Status != nil && *in.Status != "active" || in.Permissions != nil && !HasWildcard(*in.Permissions)) {
 		return nil, ErrSuperuserProtected
 	}
-	if in.Permissions != nil && !HasWildcard(*in.Permissions) {
-		var others int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM admins WHERE id<>$1 AND permissions @> '["*"]'::jsonb`, id).Scan(&others); err != nil {
+	if in.Status != nil && *in.Status != "active" || in.Permissions != nil && !(&Admin{IsBootstrapSuperuser: current.IsBootstrapSuperuser, Permissions: *in.Permissions}).FullAccess() {
+		if err := ensureAdminRemains(ctx, tx, id); err != nil {
 			return nil, err
-		}
-		if others == 0 {
-			return nil, ErrLastFullAdmin
 		}
 	}
 	var raw []byte
@@ -117,4 +113,20 @@ func (s *Service) UpdateUser(ctx context.Context, id string, in UpdateUserInput,
 		s.recordSecurityEvent(ctx, "auth.sessions.revoked", id)
 	}
 	return &current, nil
+}
+
+// Call under the same SHARE ROW EXCLUSIVE lock as the edit or deletion.
+// Project wildcards confer global access only on the bootstrap account.
+func ensureAdminRemains(ctx context.Context, tx *sql.Tx, id string) error {
+	var last bool
+	err := tx.QueryRowContext(ctx, `SELECT count(*)=1 AND coalesce(bool_or(id=$1),false)
+ FROM admins WHERE status='active' AND jsonb_typeof(permissions)='array'
+ AND ((is_bootstrap_superuser AND permissions @> '["*"]'::jsonb) OR permissions @> '["global.admin"]'::jsonb)`, id).Scan(&last)
+	if err != nil {
+		return fmt.Errorf("check active administrators: %w", err)
+	}
+	if last {
+		return ErrLastFullAdmin
+	}
+	return nil
 }
