@@ -517,69 +517,7 @@ func (s *Service) authorizeAccountEdit(ctx context.Context, id string) error {
 // the acting admin. Takes effect on the target's next request — permissions
 // are re-read from the DB by ValidateToken every time.
 func (s *Service) UpdateAccountPermissions(ctx context.Context, id string, permissions []string) (*Admin, error) {
-	if err := s.authorizeAccountEdit(ctx, id); err != nil {
-		return nil, err
-	}
-	perms, err := NormalizePermissions(permissions)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := ValidateDelegation(AdminFromContext(ctx), perms); err != nil {
-		return nil, err
-	}
-	if !HasWildcard(perms) {
-		// The bootstrap superuser must keep full access (§3).
-		var isSuperuser bool
-		if err := s.db.QueryRowContext(ctx,
-			"SELECT is_bootstrap_superuser FROM admins WHERE id = $1", id).Scan(&isSuperuser); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil, ErrAccountNotFound
-			}
-			return nil, fmt.Errorf("lookup account: %w", err)
-		}
-		if isSuperuser {
-			return nil, ErrSuperuserProtected
-		}
-
-		var fullAdmins int
-		if err := s.db.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM admins WHERE permissions @> '["*"]'::jsonb AND id <> $1`, id,
-		).Scan(&fullAdmins); err != nil {
-			return nil, fmt.Errorf("count full-access admins: %w", err)
-		}
-		if fullAdmins == 0 {
-			return nil, ErrLastFullAdmin
-		}
-	}
-
-	permsJSON, err := json.Marshal(perms)
-	if err != nil {
-		return nil, fmt.Errorf("encode permissions: %w", err)
-	}
-
-	var admin Admin
-	var permsRaw []byte
-	err = s.db.QueryRowContext(ctx, `
-		UPDATE admins SET permissions = $1 WHERE id = $2
-		RETURNING id, username, display_name, role, status, is_bootstrap_superuser,
-		          permissions, password_hash IS NOT NULL, created_at, last_login_at
-	`, permsJSON, id).Scan(&admin.ID, &admin.Username, &admin.DisplayName, &admin.Role,
-		&admin.Status, &admin.IsBootstrapSuperuser, &permsRaw, &admin.HasPassword,
-		&admin.CreatedAt, &admin.LastLoginAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrAccountNotFound
-	}
-	if err != nil {
-		if isSuperuserTriggerViolation(err) {
-			return nil, ErrSuperuserProtected
-		}
-		return nil, fmt.Errorf("update permissions: %w", err)
-	}
-	if admin.Permissions, err = decodePermissions(permsRaw); err != nil {
-		return nil, fmt.Errorf("decode permissions: %w", err)
-	}
-	return &admin, nil
+	return s.UpdateUser(ctx, id, UpdateUserInput{Permissions: &permissions})
 }
 
 // UpdateAccountProfile updates an account's display name and/or status. Nil
@@ -588,61 +526,7 @@ func (s *Service) UpdateAccountPermissions(ctx context.Context, id string, permi
 // ErrSuperuserProtected (the DB trigger is the backstop). Returns the updated
 // account.
 func (s *Service) UpdateAccountProfile(ctx context.Context, id string, displayName, status *string) (*Admin, error) {
-	if err := s.authorizeAccountEdit(ctx, id); err != nil {
-		return nil, err
-	}
-	if status != nil {
-		switch *status {
-		case "invited", "active", "disabled":
-		default:
-			return nil, fmt.Errorf("invalid status %q", *status)
-		}
-		if *status != "active" {
-			var isSuperuser bool
-			if err := s.db.QueryRowContext(ctx,
-				"SELECT is_bootstrap_superuser FROM admins WHERE id = $1", id).Scan(&isSuperuser); err != nil {
-				if errors.Is(err, sql.ErrNoRows) {
-					return nil, ErrAccountNotFound
-				}
-				return nil, fmt.Errorf("lookup account: %w", err)
-			}
-			if isSuperuser {
-				return nil, ErrSuperuserProtected
-			}
-		}
-	}
-
-	var admin Admin
-	var permsRaw []byte
-	err := s.db.QueryRowContext(ctx, `
-		UPDATE admins SET
-			display_name = COALESCE($2, display_name),
-			status       = COALESCE($3, status)
-		WHERE id = $1
-		RETURNING id, username, display_name, role, status, is_bootstrap_superuser,
-		          permissions, password_hash IS NOT NULL, created_at, last_login_at
-	`, id, displayName, status).Scan(&admin.ID, &admin.Username, &admin.DisplayName, &admin.Role,
-		&admin.Status, &admin.IsBootstrapSuperuser, &permsRaw, &admin.HasPassword,
-		&admin.CreatedAt, &admin.LastLoginAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrAccountNotFound
-	}
-	if err != nil {
-		if isSuperuserTriggerViolation(err) {
-			return nil, ErrSuperuserProtected
-		}
-		return nil, fmt.Errorf("update account profile: %w", err)
-	}
-	// If the account was disabled, terminate its sessions immediately.
-	if status != nil && *status == "disabled" {
-		if derr := s.RevokeSessions(ctx, id); derr != nil {
-			s.logger.Error("disable account: revoke sessions", "error", derr, "admin_id", id)
-		}
-	}
-	if admin.Permissions, err = decodePermissions(permsRaw); err != nil {
-		return nil, fmt.Errorf("decode permissions: %w", err)
-	}
-	return &admin, nil
+	return s.UpdateUser(ctx, id, UpdateUserInput{DisplayName: displayName, Status: status})
 }
 
 // decodePermissions fails closed for missing or malformed stored grants.
@@ -702,6 +586,9 @@ func (s *Service) DeleteAccountChecked(ctx context.Context, id string, check fun
 	if count <= 1 {
 		return ErrLastAdmin
 	}
+	if err := ensureAdminRemains(ctx, tx, id); err != nil {
+		return err
+	}
 
 	if check != nil {
 		if err := check(ctx, tx); err != nil {
@@ -728,19 +615,24 @@ func (s *Service) DeleteAccountChecked(ctx context.Context, id string, check fun
 // initiated the change stays logged in. Pass keepToken == "" to revoke all
 // sessions.
 func (s *Service) ChangePassword(ctx context.Context, adminID, oldPassword, newPassword, keepToken string) error {
-	var passwordHash string
+	if !s.sensitiveGuard.Allow(adminID) {
+		return ErrRateLimited
+	}
+	var passwordHash sql.NullString
 	err := s.db.QueryRowContext(ctx,
-		"SELECT password_hash FROM admins WHERE id = $1", adminID,
+		"SELECT password_hash FROM admins WHERE id=$1 AND status='active'", adminID,
 	).Scan(&passwordHash)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrAccountNotFound
 	}
-
-	if err := bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(oldPassword)); err != nil {
+	if err != nil {
+		return fmt.Errorf("load account: %w", err)
+	}
+	if !passwordHash.Valid || bcrypt.CompareHashAndPassword([]byte(passwordHash.String), []byte(oldPassword)) != nil {
 		return ErrWrongPassword
 	}
 	// Reject a no-op change so "rotate the credential" actually rotates it.
-	if bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(newPassword)) == nil {
+	if bcrypt.CompareHashAndPassword([]byte(passwordHash.String), []byte(newPassword)) == nil {
 		return ErrPasswordUnchanged
 	}
 
@@ -754,8 +646,13 @@ func (s *Service) ChangePassword(ctx context.Context, adminID, oldPassword, newP
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, "UPDATE admins SET password_hash=$1 WHERE id=$2", string(newHash), adminID); err != nil {
+	// Do not rotate a changed credential or an account disabled during bcrypt.
+	res, err := tx.ExecContext(ctx, "UPDATE admins SET password_hash=$1 WHERE id=$2 AND password_hash=$3 AND status='active'", string(newHash), adminID, passwordHash.String)
+	if err != nil {
 		return fmt.Errorf("update password: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return ErrWrongPassword
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE admin_id=$1 AND token_hash<>$2", adminID, hashToken(keepToken)); err != nil {
 		return fmt.Errorf("revoke other sessions: %w", err)

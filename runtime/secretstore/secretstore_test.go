@@ -101,7 +101,7 @@ func TestOpenFallsBackToLegacyKeyAndReEncrypts(t *testing.T) {
 	if bytes.Contains([]byte(write.query), []byte("updated_at")) {
 		t.Errorf("re-encrypt must not bump updated_at: %s", write.query)
 	}
-	if len(write.args) != 3 || write.args[0] != "totp.admin.7" {
+	if len(write.args) != 5 || !bytes.Equal(write.args[3].([]byte), ct) || !bytes.Equal(write.args[4].([]byte), nonce) || write.args[0] != "totp.admin.7" {
 		t.Fatalf("unexpected re-encrypt args: %#v", write.args)
 	}
 	newCT, ok := write.args[1].([]byte)

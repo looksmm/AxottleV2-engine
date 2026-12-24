@@ -481,6 +481,10 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	token, _ := s.sessions.RequestToken(r)
 	a := auth.AdminFromContext(r.Context())
 	if err := s.auth.ChangePassword(r.Context(), a.ID, req.Old, req.New, token); err != nil {
+		if errors.Is(err, auth.ErrRateLimited) {
+			failure(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
 		failure(w, 400, "password change refused")
 		return
 	}
