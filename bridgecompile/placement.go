@@ -17,17 +17,11 @@ func (d TransitDraft) TransitIdentity() (string, []string, error) {
 	}
 	var id string
 	for _, o := range d.Outbounds {
-		eps := array(obj(o, "settings"), "vnext")
-		if len(eps) != 1 {
-			return "", nil, errors.New("неоднозначный адрес транзита")
+		peer, ok := transitMember(o)
+		if !ok {
+			return "", nil, errors.New("неоднозначный адрес или пользователь транзита")
 		}
-		ep, _ := eps[0].(object)
-		users := array(ep, "users")
-		if len(users) != 1 {
-			return "", nil, errors.New("неоднозначная служебная учётная запись")
-		}
-		u, _ := users[0].(object)
-		uid := str(u, "id")
+		uid := str(peer, "id")
 		if uid == "" || (id != "" && id != uid) {
 			return "", nil, errors.New("у выходов разные служебные учётные записи")
 		}

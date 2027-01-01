@@ -220,11 +220,31 @@ func Daily(ctx context.Context, db *sql.DB, pid, id string, days int) ([]availab
 func AppliedTransit(ctx context.Context, db *sql.DB, project, entry string) ([]availability.TransitExit, error) {
 	rows, err := db.QueryContext(ctx, `SELECT DISTINCT n.id,peer->>'address'
  FROM node_config_contributions c JOIN connection_bundles b ON b.id=c.bundle_id AND b.project_id=$1 AND b.active_version_id=c.version_id
- CROSS JOIN LATERAL jsonb_array_elements(c.body_fragment_json->'outbounds') o
- CROSS JOIN LATERAL jsonb_array_elements(o#>'{settings,vnext}') peer
+ CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(c.body_fragment_json->'outbounds')='array'
+   THEN c.body_fragment_json->'outbounds' ELSE '[]'::jsonb END) o
+ CROSS JOIN LATERAL (SELECT o->'settings' AS st) s
+ CROSS JOIN LATERAL (SELECT CASE
+   WHEN jsonb_typeof(st) <> 'object' OR st ?| array['users','servers'] THEN NULL
+   WHEN NOT st ? 'vnext' THEN st
+   WHEN st ?| array['address','port','id','flow','encryption'] OR jsonb_typeof(st->'vnext') <> 'array' THEN NULL
+   WHEN jsonb_array_length(st->'vnext') = 1 THEN st#>'{vnext,0}'
+ END AS peer) dst
  JOIN node_config_contributions tr ON tr.bundle_id=c.bundle_id AND tr.version_id=c.version_id AND tr.status='active' AND tr.profile_role='transit'
  JOIN nodes n ON n.id=tr.node_id AND n.project_id=b.project_id
- WHERE c.node_id=$2 AND c.status='active' AND c.profile_role='entry' AND o->>'protocol'='vless' AND peer->>'port'='2053'
+ WHERE c.node_id=$2 AND c.status='active' AND c.profile_role='entry' AND o->>'protocol'='vless' AND peer->'port'='2053'::jsonb
+ AND jsonb_typeof(peer->'address')='string' AND NOT peer ?| array['vnext','servers']
+ AND (NOT st ? 'vnext' OR NOT peer ?| array['id','flow','encryption'])
+ -- Xray decodes struct keys case-insensitively. A second spelling of an
+ -- endpoint or container must not let SQL confirm a different destination.
+ AND NOT EXISTS (
+   SELECT FROM (VALUES (o),(st),(peer),(peer#>'{users,0}')) levels(v)
+   CROSS JOIN LATERAL jsonb_object_keys(CASE WHEN jsonb_typeof(v)='object' THEN v END) k(key)
+   WHERE k.key<>lower(k.key) AND lower(k.key) IN
+     ('protocol','settings','address','port','vnext','servers','users','id','flow','encryption'))
+ AND CASE WHEN NOT peer ? 'users' THEN true
+   WHEN jsonb_typeof(peer->'users') <> 'array' THEN false
+   ELSE jsonb_array_length(peer->'users')=1 AND jsonb_typeof(peer#>'{users,0}')='object'
+      AND NOT (peer#>'{users,0}') ?| array['address','port','vnext','servers','users'] END
  AND (peer->>'address'=n.ip OR EXISTS(SELECT FROM node_ips i WHERE i.node_id=n.id AND i.present AND NOT i.standby AND i.ip::text=peer->>'address')) ORDER BY 1,2`, project, entry)
 	if err != nil {
 		return nil, err

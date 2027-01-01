@@ -48,15 +48,10 @@ func resolvePool(cfg, bal object, block Block, prefix string, inspect bool) (Bra
 		if (i+1 < len(tags) && strings.HasPrefix(tags[i+1], tag)) || str(o, "protocol") != "vless" {
 			continue
 		}
-		targets := array(obj(o, "settings"), "vnext")
-		if len(targets) != 1 {
+		ep, ok := transitMember(o)
+		if !ok || (!slices.Contains(published, tag) && str(ep, "id") == "") {
 			continue
 		}
-		ep, _ := targets[0].(object)
-		if !slices.Contains(published, tag) && !slices.ContainsFunc(array(ep, "users"), func(v any) bool { u, _ := v.(object); return str(u, "id") != "" }) {
-			continue
-		}
-
 		port, _ := ep["port"].(json.Number)
 		n, err := port.Int64()
 		if err != nil || n < 1 || n > 65535 || str(ep, "address") == "" {

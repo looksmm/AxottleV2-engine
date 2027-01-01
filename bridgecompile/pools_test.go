@@ -21,6 +21,9 @@ func TestEditPreparedPoolAndProbes(t *testing.T) {
 	observ["subjectSelector"] = toValues([]string{other, a, b})
 	for _, tag := range []string{a, b} {
 		outbound := object{"protocol": "vless", "tag": tag, "settings": object{"vnext": []any{object{"address": "exit.example", "port": json.Number("2053"), "users": []any{object{"id": "private-test-id"}}}}}}
+		if tag == b {
+			outbound["settings"] = object{"address": "exit.example", "port": json.Number("2053"), "id": "private-test-id"}
+		}
 		cfg["outbounds"] = append(array(cfg, "outbounds"), outbound)
 	}
 	original, _ := json.Marshal(cfg["outbounds"])

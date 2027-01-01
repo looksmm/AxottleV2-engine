@@ -205,3 +205,48 @@ func TestAgentScope(t *testing.T) {
 		t.Fatal("cross project task")
 	}
 }
+
+func TestAppliedTransitSingleDestination(t *testing.T) {
+	db := testdb.Open(t, nil)
+	_, err := db.Exec(`CREATE TABLE connection_bundles(id text,project_id text,active_version_id text);
+ CREATE TABLE node_config_contributions(node_id text,bundle_id text,version_id text,profile_role text,status text,body_fragment_json jsonb);
+ CREATE TABLE nodes(id text,project_id text,ip text);
+ CREATE TABLE node_ips(node_id text,ip text,present boolean,standby boolean);
+ INSERT INTO connection_bundles VALUES('bundle','p','v');
+ INSERT INTO nodes VALUES ('exit','p','192.0.2.1'),('alien','other','192.0.2.2');
+ INSERT INTO node_ips VALUES ('exit','2001:db8::1',true,false), ('exit','2001:db8::2',true,true);
+ INSERT INTO node_config_contributions VALUES
+ ('entry','bundle','v','entry','active','{}'),
+ ('exit','bundle','v','transit','active','{}'),
+ ('alien','bundle','v','transit','active','{}');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ settings, want string }{
+		{`{"address":"192.0.2.1","port":2053,"id":"test"}`, "192.0.2.1"},
+		{`{"vnext":[{"address":"2001:db8::1","port":2053,"users":[{"id":"test"}]}]}`, "2001:db8::1"},
+		{`{"address":"192.0.2.2","port":2053}`, ""},
+		{`{"address":"2001:db8::2","port":2053}`, ""},
+		{`{"address":"192.0.2.1","port":443}`, ""},
+		{`{"address":"192.0.2.1","port":"2053"}`, ""},
+		{`{"address":"192.0.2.1","port":2053,"vnext":null}`, ""},
+		{`{"vnext":[{"address":"192.0.2.1","port":2053},{}]}`, ""},
+		{`{"vnext":[{"address":"192.0.2.1","port":2053,"users":[{},{}]}]}`, ""},
+		{`{"vnext":[{"address":"192.0.2.1","port":2053,"users":"malformed"}]}`, ""},
+		{`{"vnext":{}}`, ""},
+		{`{"address":"192.0.2.1","port":2053,"Port":443}`, ""},
+		{`{"address":"192.0.2.1","port":2053,"VNext":[]}`, ""},
+		{`{"vnext":[{"address":"192.0.2.1","port":2053,"Address":"192.0.2.2"}]}`, ""},
+		{`{"vnext":[{"address":"192.0.2.1","port":2053,"id":"mixed"}]}`, ""},
+		{`{"vnext":[{"address":"192.0.2.1","port":2053,"users":[{"Port":443}]}]}`, ""},
+	} {
+		if _, err := db.Exec(`UPDATE node_config_contributions SET body_fragment_json=$1::jsonb WHERE node_id='entry'`,
+			`{"outbounds":[{"protocol":"vless","settings":`+tc.settings+`}]}`); err != nil {
+			t.Fatal(err)
+		}
+		got, err := AppliedTransit(t.Context(), db, "p", "entry")
+		if err != nil || tc.want == "" && len(got) != 0 || tc.want != "" && (len(got) != 1 || got[0].ID != "exit" || got[0].Address != tc.want) {
+			t.Fatalf("expected %q, got %v err %v", tc.want, got, err)
+		}
+	}
+}

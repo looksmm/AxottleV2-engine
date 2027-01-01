@@ -72,7 +72,11 @@ func TestPreparedTransitIdentities(t *testing.T) {
 		reality := object{"privateKey": base64.RawURLEncoding.EncodeToString(key.Bytes()), "serverNames": []string{"template.example"}, "target": target}
 		listeners = append(listeners, object{"tag": role, "port": 2053, "listen": listen, "protocol": "vless", "settings": object{"clients": []any{}}, "streamSettings": object{"security": "reality", "network": "raw", "realitySettings": reality}})
 		rules = append(rules, object{"inboundTag": []string{role}, "outboundTag": "DIRECT"})
-		members = append(members, object{"tag": "transit-member-" + role + "-template", "protocol": "vless", "settings": object{"vnext": []object{{"address": "template.example", "port": 2053}}}, "streamSettings": object{"realitySettings": object{"serverName": "template.example", "password": base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes())}}})
+		settings := object{"address": "template.example", "port": 2053, "id": "service", "flow": "xtls-rprx-vision", "encryption": "none"}
+		if role == "local" {
+			settings = object{"vnext": []object{{"address": "template.example", "port": 2053, "users": []object{{"id": "service", "flow": "xtls-rprx-vision", "encryption": "none"}}}}}
+		}
+		members = append(members, object{"tag": "transit-member-" + role + "-template", "protocol": "vless", "settings": settings, "streamSettings": object{"realitySettings": object{"serverName": "template.example", "password": base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes())}}})
 	}
 	spec := TransitSpec{Profile: encode(t, object{"inbounds": listeners, "routing": object{"rules": rules}}), Entry: encode(t, object{"outbounds": members}), NodeID: "node12345", Domain: "destination.example", IPv6: "2001:db8::2", TemplateDomain: "template.example"}
 	seen := map[string]bool{}
@@ -80,6 +84,16 @@ func TestPreparedTransitIdentities(t *testing.T) {
 		d, err := PrepareTransit(spec)
 		if err != nil {
 			t.Fatal(err)
+		}
+		uid, tags, err := d.TransitIdentity()
+		if err != nil || uid != "service" || len(tags) != 2 {
+			t.Fatal("identity lost", err)
+		}
+		for _, out := range d.Outbounds {
+			got := obj(out, "settings")
+			if got["address"] != spec.Domain || got["id"] != uid || got["vnext"] != nil || got["flow"] != "xtls-rprx-vision" || got["encryption"] != "none" {
+				t.Fatal("changed service account or legacy clone")
+			}
 		}
 		adopted, err := PrepareBoundTransit(spec, d.Profile)
 		if err != nil || string(encode(t, adopted)) != string(encode(t, d)) {
@@ -123,6 +137,23 @@ func TestPreparedTransitIdentities(t *testing.T) {
 			if !strings.HasPrefix(str(in, "tag"), "stage-node12345-") {
 				t.Fatal("unexpected listener identity")
 			}
+		}
+	}
+}
+
+func TestRejectAmbiguousTransitAccount(t *testing.T) {
+	for _, raw := range []string{
+		`{"vnext":[{},{}]}`, `{"vnext":[{"users":[{},{}]}]}`,
+		`{"vnext":[{}],"id":"second"}`, `{"vnext":null,"port":2053}`, `{"VNext":[{}]}`,
+		`{"vnext":[{"address":"example.org","users":[{"address":"other.example"}]}]}`,
+		`{"Address":"example.org","address":"second"}`, `{"users":[{}]}`,
+	} {
+		st, err := parse([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := transitMember(object{"protocol": "vless", "settings": st}); ok {
+			t.Errorf("accepted %s", raw)
 		}
 	}
 }

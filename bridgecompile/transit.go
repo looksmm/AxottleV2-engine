@@ -112,11 +112,10 @@ func PrepareBoundTransit(spec TransitSpec, existing json.RawMessage) (TransitDra
 		for _, x := range array(entry, "outbounds") {
 			o, _ := x.(object)
 			relay := obj(obj(o, "streamSettings"), "realitySettings")
-			targets := array(obj(o, "settings"), "vnext")
-			if str(o, "protocol") != "vless" || len(targets) != 1 {
+			ep, ok := transitMember(o)
+			if !ok || str(ep, "id") == "" {
 				continue
 			}
-			ep, _ := targets[0].(object)
 			if str(ep, "address") != spec.TemplateDomain || ep["port"] != json.Number("2053") || str(relay, "serverName") != spec.TemplateDomain {
 				continue
 			}
@@ -201,7 +200,11 @@ func PrepareBoundTransit(spec TransitSpec, existing json.RawMessage) (TransitDra
 		newMember := tag[:cut+1] + spec.NodeID
 		clone["tag"] = newMember
 		result.Replacements[tag] = newMember
-		to := array(obj(clone, "settings"), "vnext")[0].(object)
+		to, ok := transitMember(clone)
+		if !ok {
+			return result, errors.New("неоднозначный транзитный выход")
+		}
+		clone["settings"] = to
 		to["address"] = spec.Domain
 		streamOut := obj(clone, "streamSettings")
 		rOut := obj(streamOut, "realitySettings")
@@ -304,4 +307,66 @@ func TransitEntryCandidate(entry json.RawMessage, d TransitDraft) (json.RawMessa
 	}
 	cfg["outbounds"] = outs
 	return json.Marshal(cfg)
+}
+
+// transitMember returns a detached VLESS account in the modern layout. The
+// inspector may still see a deployed endpoint without credentials. Activation
+// and cloning always require an explicit account. Never pick the first user.
+func transitMember(out object) (object, bool) {
+	if str(out, "protocol") != "vless" {
+		return nil, false
+	}
+	st := obj(out, "settings")
+	if len(st) == 0 {
+		return nil, false
+	}
+	_, legacy := st["vnext"]
+	dst := object{}
+	seen := map[string]bool{}
+	for level, group := 0, st; ; level++ {
+		next := ""
+		switch {
+		case legacy && level == 0:
+			next = "vnext"
+		case level == 1:
+			if _, ok := group["users"]; ok {
+				next = "users"
+			}
+		}
+		for name, value := range group {
+			if name == next && next != "" {
+				continue
+			}
+			key := strings.ToLower(name)
+			if seen[key] {
+				return nil, false
+			}
+			switch key {
+			case "vnext", "servers", "users":
+				return nil, false
+			case "address", "port":
+				if name != key || legacy && level != 1 {
+					return nil, false
+				}
+			case "id", "flow", "encryption":
+				if name != key || legacy && level != 2 {
+					return nil, false
+				}
+			}
+			seen[key] = true
+			dst[name] = value
+		}
+		if next == "" {
+			break
+		}
+		items := array(group, next)
+		if len(items) != 1 {
+			return nil, false
+		}
+		group, _ = items[0].(object)
+		if group == nil {
+			return nil, false
+		}
+	}
+	return dst, true
 }
